@@ -177,12 +177,24 @@ async def cb_group_ack_read(callback: CallbackQuery, db: Database) -> None:
 
 
 @router.callback_query(F.data == "ack:who")
-async def cb_group_ack_who(callback: CallbackQuery, db: Database) -> None:
-    if not callback.message:
+async def cb_group_ack_who(
+    callback: CallbackQuery,
+    bot: Bot,
+    db: Database,
+    perms: PermissionService,
+) -> None:
+    if not callback.message or not callback.from_user:
         await callback.answer()
         return
 
     chat_id = callback.message.chat.id
+    if not await perms.is_group_admin(bot, db, chat_id, callback.from_user.id):
+        await callback.answer(
+            "⛔️ Список прочитавших доступен только администраторам группы.",
+            show_alert=True,
+        )
+        return
+
     message_id = callback.message.message_id
     delivery = await db.get_delivery(chat_id, message_id)
     if delivery is None or not delivery.readers:
