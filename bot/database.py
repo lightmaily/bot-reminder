@@ -27,6 +27,24 @@ class TopicRecord:
 
 
 @dataclass
+class ReadReceiptRecord:
+    user_id: int
+    full_name: str
+    username: str | None
+    read_at: str
+
+
+@dataclass
+class DeliveryRecord:
+    reminder_id: int
+    chat_id: int
+    thread_id: int
+    message_id: int
+    sent_at: str
+    readers: list[ReadReceiptRecord]
+
+
+@dataclass
 class ReminderRecord:
     id: int
     chat_id: int
@@ -41,6 +59,7 @@ class ReminderRecord:
     last_sent_at: str | None
     group_title: str = ""
     topic_name: str = ""
+    track_reads: bool = True
 
 
 class Database:
@@ -108,8 +127,33 @@ class Database:
                 user_id INTEGER PRIMARY KEY,
                 timezone TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS deliveries (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                reminder_id INTEGER NOT NULL,
+                thread_id INTEGER NOT NULL DEFAULT 0,
+                sent_at TEXT NOT NULL,
+                PRIMARY KEY (chat_id, message_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS delivery_reads (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                full_name TEXT NOT NULL,
+                username TEXT,
+                read_at TEXT NOT NULL,
+                PRIMARY KEY (chat_id, message_id, user_id),
+                FOREIGN KEY (chat_id, message_id) REFERENCES deliveries(chat_id, message_id) ON DELETE CASCADE
+            );
             """
         )
+        # Safe migration for track_reads column on existing SQLite DBs
+        try:
+            await self.conn.execute("ALTER TABLE reminders ADD COLUMN track_reads INTEGER NOT NULL DEFAULT 1")
+        except Exception:
+            pass
         await self.conn.commit()
 
     @staticmethod
@@ -268,6 +312,7 @@ class Database:
             topic_name=row["topic_name"] if "topic_name" in row.keys() and row["topic_name"] else (
                 "General (Основная)" if row["thread_id"] == 0 else f"Тема #{row['thread_id']}"
             ),
+            track_reads=bool(row["track_reads"]) if "track_reads" in row.keys() else True,
         )
 
     async def create_reminder(
@@ -397,5 +442,125 @@ class Database:
         await self.conn.commit()
 
     async def delete_reminder(self, reminder_id: int) -> None:
+        await self.conn.execute("DELETE FROM deliveries WHERE reminder_id = ?", (reminder_id,))
         await self.conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
         await self.conn.commit()
+
+    async def set_reminder_track_reads(self, reminder_id: int, track_reads: bool) -> None:
+        await self.conn.execute(
+            "UPDATE reminders SET track_reads = ? WHERE id = ?",
+            (int(track_reads), reminder_id),
+        )
+        await self.conn.commit()
+
+    # ---------- Deliveries & Read Receipts ----------
+
+    async def record_delivery(
+        self,
+        reminder_id: int,
+        chat_id: int,
+        thread_id: int,
+        message_id: int,
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT OR REPLACE INTO deliveries (chat_id, message_id, reminder_id, thread_id, sent_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (chat_id, message_id, reminder_id, thread_id, self._now_iso()),
+        )
+        await self.conn.commit()
+
+    async def _fetch_readers(self, chat_id: int, message_id: int) -> list[ReadReceiptRecord]:
+        async with self.conn.execute(
+            """
+            SELECT user_id, full_name, username, read_at
+            FROM delivery_reads
+            WHERE chat_id = ? AND message_id = ?
+            ORDER BY read_at ASC
+            """,
+            (chat_id, message_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [
+                ReadReceiptRecord(
+                    user_id=r["user_id"],
+                    full_name=r["full_name"],
+                    username=r["username"],
+                    read_at=r["read_at"],
+                )
+                for r in rows
+            ]
+
+    async def get_delivery(self, chat_id: int, message_id: int) -> DeliveryRecord | None:
+        async with self.conn.execute(
+            """
+            SELECT reminder_id, chat_id, thread_id, message_id, sent_at
+            FROM deliveries
+            WHERE chat_id = ? AND message_id = ?
+            """,
+            (chat_id, message_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                return None
+            readers = await self._fetch_readers(chat_id, message_id)
+            return DeliveryRecord(
+                reminder_id=row["reminder_id"],
+                chat_id=row["chat_id"],
+                thread_id=row["thread_id"],
+                message_id=row["message_id"],
+                sent_at=row["sent_at"],
+                readers=readers,
+            )
+
+    async def mark_delivery_read(
+        self,
+        chat_id: int,
+        message_id: int,
+        user_id: int,
+        full_name: str,
+        username: str | None,
+    ) -> tuple[bool, DeliveryRecord | None]:
+        delivery = await self.get_delivery(chat_id, message_id)
+        if delivery is None:
+            return False, None
+        already = any(r.user_id == user_id for r in delivery.readers)
+        if not already:
+            await self.conn.execute(
+                """
+                INSERT OR IGNORE INTO delivery_reads (chat_id, message_id, user_id, full_name, username, read_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (chat_id, message_id, user_id, full_name, username, self._now_iso()),
+            )
+            await self.conn.commit()
+            delivery = await self.get_delivery(chat_id, message_id)
+        return already, delivery
+
+    async def list_reminder_deliveries(self, reminder_id: int, limit: int = 5) -> list[DeliveryRecord]:
+        async with self.conn.execute(
+            """
+            SELECT reminder_id, chat_id, thread_id, message_id, sent_at
+            FROM deliveries
+            WHERE reminder_id = ?
+            ORDER BY sent_at DESC
+            LIMIT ?
+            """,
+            (reminder_id, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            result: list[DeliveryRecord] = []
+            for row in rows:
+                readers = await self._fetch_readers(row["chat_id"], row["message_id"])
+                result.append(
+                    DeliveryRecord(
+                        reminder_id=row["reminder_id"],
+                        chat_id=row["chat_id"],
+                        thread_id=row["thread_id"],
+                        message_id=row["message_id"],
+                        sent_at=row["sent_at"],
+                        readers=readers,
+                    )
+                )
+            return result

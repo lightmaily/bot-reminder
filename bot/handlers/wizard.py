@@ -35,6 +35,7 @@ from bot.schedule_utils import (
     get_next_run_time,
     parse_datetime_str,
     parse_interval_str,
+    parse_multiple_times_str,
     parse_time_str,
     parse_topic_link,
 )
@@ -131,17 +132,37 @@ async def show_step_time(
     state: FSMContext,
     subtitle: str,
     back_cb: str = "wiz:back:freq",
+    multi: bool = True,
 ) -> None:
     user_id = target.from_user.id  # type: ignore[union-attr]
     tz_name = await db.get_user_timezone(user_id)
+    data = await state.get_data()
+    selected_times: list[str] = sorted(set(data.get("selected_times", [])))
+    await state.update_data(time_subtitle=subtitle, time_back_cb=back_cb, time_multi=multi)
     await state.set_state(ReminderWizard.entering_time)
+
+    if multi:
+        chosen = ", ".join(selected_times) if selected_times else "пока не выбрано"
+        hint = (
+            f"Выбранное время: <b>{chosen}</b>\n\n"
+            "Можно выбрать <b>одно или несколько времён в день</b> кнопками ниже (и нажать <b>«➡️ Готово»</b>), "
+            "либо отправить текстом через запятую, например:\n"
+            "<code>09:30</code> или <code>09:00, 14:30, 19:00</code>"
+        )
+    else:
+        hint = "Нажмите на быструю кнопку или введите точное время в формате <code>ЧЧ:ММ</code> (например <code>09:30</code>):"
+
     text = (
-        f"🕒 <b>Выберите время отправки</b>\n"
+        "🕒 <b>Выберите время отправки</b>\n"
         f"{subtitle}\n"
         f"Часовой пояс: <i>{esc(format_tz_short(tz_name))}</i>\n\n"
-        "Нажмите на быструю кнопку или введите точное время в формате <code>ЧЧ:ММ</code> (например <code>09:30</code>):"
+        f"{hint}"
     )
-    await edit_or_send(target, text, reply_markup=wizard_time_presets_kb(back_cb=back_cb))
+    await edit_or_send(
+        target,
+        text,
+        reply_markup=wizard_time_presets_kb(back_cb=back_cb, selected_times=selected_times, multi=multi),
+    )
 
 
 async def show_step_confirm(
@@ -338,21 +359,23 @@ async def cb_wiz_freq(callback: CallbackQuery, db: Database, state: FSMContext) 
     await state.update_data(schedule_type=freq)
 
     if freq == "daily":
-        await show_step_time(callback, db, state, subtitle="📅 Режим: <b>Каждый день</b>")
+        await state.update_data(selected_times=[])
+        await show_step_time(callback, db, state, subtitle="📅 Режим: <b>Каждый день</b>", multi=True)
         return
 
     if freq == "weekly":
-        # Default pre-selection: Mon–Fri (empty or weekdays? Let's start empty so user taps clearly, with 1-tap presets!)
-        await state.update_data(selected_weekdays=[])
+        await state.update_data(selected_weekdays=[], every_weeks=1, selected_times=[])
         await state.set_state(ReminderWizard.choosing_weekdays)
         text = (
             "🗓 <b>По дням недели</b>\n\n"
-            "Отметьте нужные дни недели (можно выбрать несколько) и нажмите <b>«➡️ Выбрать время»</b>:"
+            "Отметьте нужные дни недели (например, только Пт или Пн/Ср/Пт) и частоту повтора "
+            "(каждую неделю или раз в 2–4 недели), затем нажмите <b>«➡️ Выбрать время»</b>:"
         )
-        await edit_or_send(callback, text, reply_markup=wizard_weekdays_kb(set()))
+        await edit_or_send(callback, text, reply_markup=wizard_weekdays_kb(set(), every_weeks=1))
         return
 
     if freq == "monthly":
+        await state.update_data(selected_times=[])
         await state.set_state(ReminderWizard.entering_monthly_day)
         text = (
             "📆 <b>Раз в месяц</b>\n\n"
@@ -390,24 +413,41 @@ async def cb_wiz_freq(callback: CallbackQuery, db: Database, state: FSMContext) 
 # --- Weekly ---
 
 
+async def _render_weekdays_step(callback: CallbackQuery, selected: set[int], every_weeks: int) -> None:
+    chosen_str = ", ".join(WEEKDAYS_RU[d] for d in sorted(selected)) if selected else "пока не выбраны"
+    freq_str = "каждую неделю" if every_weeks == 1 else f"раз в {every_weeks} нед."
+    text = (
+        "🗓 <b>По дням недели</b>\n\n"
+        f"Дни: <b>{chosen_str}</b>\n"
+        f"Повтор: <b>{freq_str}</b>\n\n"
+        "Отметьте нужные дни и нажмите <b>«➡️ Выбрать время»</b>:"
+    )
+    await edit_or_send(callback, text, reply_markup=wizard_weekdays_kb(selected, every_weeks=every_weeks))
+
+
 @router.callback_query(F.data.startswith("wiz:wday:"))
 async def cb_wiz_toggle_weekday(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
     day_idx = int(callback.data.split(":")[2])  # type: ignore[union-attr]
     data = await state.get_data()
     selected = set(data.get("selected_weekdays", []))
+    every_weeks = int(data.get("every_weeks", 1))
     if day_idx in selected:
         selected.remove(day_idx)
     else:
         selected.add(day_idx)
     await state.update_data(selected_weekdays=sorted(selected))
-    chosen_str = ", ".join(WEEKDAYS_RU[d] for d in sorted(selected)) if selected else "пока не выбраны"
-    text = (
-        "🗓 <b>По дням недели</b>\n\n"
-        f"Выбрано: <b>{chosen_str}</b>\n"
-        "Отметьте нужные дни и нажмите <b>«➡️ Выбрать время»</b>:"
-    )
-    await edit_or_send(callback, text, reply_markup=wizard_weekdays_kb(selected))
+    await _render_weekdays_step(callback, selected, every_weeks)
+
+
+@router.callback_query(F.data.startswith("wiz:wfreq:"))
+async def cb_wiz_week_freq(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    every_weeks = int(callback.data.split(":")[2])  # type: ignore[union-attr]
+    data = await state.get_data()
+    selected = set(data.get("selected_weekdays", []))
+    await state.update_data(every_weeks=every_weeks)
+    await _render_weekdays_step(callback, selected, every_weeks)
 
 
 @router.callback_query(F.data.startswith("wiz:wpreset:"))
@@ -420,26 +460,31 @@ async def cb_wiz_weekday_preset(callback: CallbackQuery, state: FSMContext) -> N
         "all": [0, 1, 2, 3, 4, 5, 6],
     }
     selected = set(mapping.get(preset, []))
+    data = await state.get_data()
+    every_weeks = int(data.get("every_weeks", 1))
     await state.update_data(selected_weekdays=sorted(selected))
-    chosen_str = ", ".join(WEEKDAYS_RU[d] for d in sorted(selected))
-    text = (
-        "🗓 <b>По дням недели</b>\n\n"
-        f"Выбрано: <b>{chosen_str}</b>\n"
-        "Отметьте нужные дни и нажмите <b>«➡️ Выбрать время»</b>:"
-    )
-    await edit_or_send(callback, text, reply_markup=wizard_weekdays_kb(selected))
+    await _render_weekdays_step(callback, selected, every_weeks)
 
 
 @router.callback_query(F.data == "wiz:wdays_done")
 async def cb_wiz_wdays_done(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
     data = await state.get_data()
     selected = sorted(set(data.get("selected_weekdays", [])))
+    every_weeks = int(data.get("every_weeks", 1))
     if not selected:
         await callback.answer("Выберите хотя бы один день недели", show_alert=True)
         return
     await callback.answer()
     days_label = ", ".join(WEEKDAYS_RU[d] for d in selected)
-    await show_step_time(callback, db, state, subtitle=f"🗓 Дни: <b>{days_label}</b>", back_cb="wiz:freq:weekly")
+    freq_label = "каждую неделю" if every_weeks == 1 else f"раз в {every_weeks} нед."
+    await show_step_time(
+        callback,
+        db,
+        state,
+        subtitle=f"🗓 Дни: <b>{days_label}</b> ({freq_label})",
+        back_cb="wiz:freq:weekly",
+        multi=True,
+    )
 
 
 # --- Monthly ---
@@ -521,6 +566,7 @@ async def cb_wiz_once_day(callback: CallbackQuery, db: Database, state: FSMConte
         state,
         subtitle=f"1️⃣ Дата: <b>{label} ({target_date.strftime('%d.%m.%Y')})</b>",
         back_cb="wiz:freq:once",
+        multi=False,
     )
 
 
@@ -548,25 +594,38 @@ async def msg_wiz_once_datetime(message: Message, db: Database, state: FSMContex
 # --- Time entry (shared by daily, weekly, monthly, once+preset) ---
 
 
-async def _apply_time_and_confirm(
+async def _apply_times_and_confirm(
     target: CallbackQuery | Message,
     db: Database,
     state: FSMContext,
-    hour: int,
-    minute: int,
+    times: list[str],
 ) -> None:
     data = await state.get_data()
     sched_type: str = data["schedule_type"]
     user_id = target.from_user.id  # type: ignore[union-attr]
     tz_name = await db.get_user_timezone(user_id)
+    times_sorted = sorted(set(times))
+    if not times_sorted:
+        return
 
     if sched_type == "daily":
-        schedule_data: dict[str, Any] = {"hour": hour, "minute": minute}
+        schedule_data: dict[str, Any] = {"times": times_sorted}
     elif sched_type == "weekly":
-        schedule_data = {"days": data["selected_weekdays"], "hour": hour, "minute": minute}
+        every_weeks = int(data.get("every_weeks", 1))
+        schedule_data = {
+            "days": data["selected_weekdays"],
+            "times": times_sorted,
+            "every_weeks": every_weeks,
+        }
+        if every_weeks > 1:
+            schedule_data["anchor_date"] = datetime.now(ZoneInfo(tz_name)).isoformat()
     elif sched_type == "monthly":
-        schedule_data = {"day": data["monthly_day"], "hour": hour, "minute": minute}
+        schedule_data = {"day": data["monthly_day"], "times": times_sorted}
     elif sched_type == "once":
+        hm = parse_time_str(times_sorted[0])
+        if hm is None:
+            return
+        hour, minute = hm
         tz = ZoneInfo(tz_name)
         date_obj = datetime.fromisoformat(data["once_date"]).date()
         dt = datetime(date_obj.year, date_obj.month, date_obj.day, hour, minute, tzinfo=tz)
@@ -588,25 +647,89 @@ async def _apply_time_and_confirm(
 @router.callback_query(ReminderWizard.entering_time, F.data.startswith("wiz:time:"))
 async def cb_wiz_time_preset(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
     hhmm = callback.data.split(":")[2]  # type: ignore[union-attr]
-    hour, minute = int(hhmm[:2]), int(hhmm[2:])
-    await _apply_time_and_confirm(callback, db, state, hour, minute)
-    try:
-        await callback.answer()
-    except Exception:
-        pass
+    time_str = f"{hhmm[:2]}:{hhmm[2:]}"
+    data = await state.get_data()
+    multi = bool(data.get("time_multi", True))
+
+    if not multi:
+        await _apply_times_and_confirm(callback, db, state, [time_str])
+        try:
+            await callback.answer()
+        except Exception:
+            pass
+        return
+
+    selected = set(data.get("selected_times", []))
+    if time_str in selected:
+        selected.remove(time_str)
+    else:
+        selected.add(time_str)
+    await state.update_data(selected_times=sorted(selected))
+    await callback.answer()
+    await show_step_time(
+        callback,
+        db,
+        state,
+        subtitle=data.get("time_subtitle", ""),
+        back_cb=data.get("time_back_cb", "wiz:back:freq"),
+        multi=True,
+    )
+
+
+@router.callback_query(ReminderWizard.entering_time, F.data.startswith("wiz:tpreset:"))
+async def cb_wiz_time_multi_preset(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    preset = callback.data.split(":")[2]  # type: ignore[union-attr]
+    data = await state.get_data()
+    if preset == "2":
+        selected = ["09:00", "18:00"]
+    elif preset == "3":
+        selected = ["09:00", "14:00", "19:00"]
+    else:
+        selected = []
+    await state.update_data(selected_times=selected)
+    await callback.answer()
+    await show_step_time(
+        callback,
+        db,
+        state,
+        subtitle=data.get("time_subtitle", ""),
+        back_cb=data.get("time_back_cb", "wiz:back:freq"),
+        multi=True,
+    )
+
+
+@router.callback_query(ReminderWizard.entering_time, F.data == "wiz:times_done")
+async def cb_wiz_times_done(callback: CallbackQuery, db: Database, state: FSMContext) -> None:
+    data = await state.get_data()
+    selected: list[str] = sorted(set(data.get("selected_times", [])))
+    if not selected:
+        await callback.answer("Выберите хотя бы одно время", show_alert=True)
+        return
+    await callback.answer()
+    await _apply_times_and_confirm(callback, db, state, selected)
 
 
 @router.message(ReminderWizard.entering_time)
 async def msg_wiz_time(message: Message, db: Database, state: FSMContext) -> None:
-    parsed = parse_time_str(message.text or "")
-    if not parsed:
+    data = await state.get_data()
+    multi = bool(data.get("time_multi", True))
+    parsed_list = parse_multiple_times_str(message.text or "")
+    if not parsed_list:
+        example = "<code>09:30</code> или <code>09:00, 18:00</code>" if multi else "<code>09:30</code>"
         await message.answer(
-            "❌ Неверный формат времени. Введите <code>ЧЧ:ММ</code>, например <code>09:30</code> или <code>18:00</code>.",
+            f"❌ Неверный формат времени. Введите {example}.",
             parse_mode="HTML",
         )
         return
-    hour, minute = parsed
-    await _apply_time_and_confirm(message, db, state, hour, minute)
+
+    if not multi:
+        await _apply_times_and_confirm(message, db, state, [parsed_list[0]])
+        return
+
+    existing: list[str] = data.get("selected_times", [])
+    combined = sorted(set(existing) | set(parsed_list))
+    await state.update_data(selected_times=combined)
+    await _apply_times_and_confirm(message, db, state, combined)
 
 
 # ---------- Step 5: Confirm, Test, Back & Cancel ----------

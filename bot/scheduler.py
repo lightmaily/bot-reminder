@@ -5,12 +5,24 @@ from datetime import datetime
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from bot.database import Database, ReminderRecord
-from bot.schedule_utils import build_trigger
+from bot.schedule_utils import build_triggers
 
 logger = logging.getLogger(__name__)
+
+
+def build_read_ack_keyboard(read_count: int = 0) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"✅ Прочитал(а) ({read_count})", callback_data="ack:read"),
+                InlineKeyboardButton(text="👥 Кто прочитал", callback_data="ack:who"),
+            ]
+        ]
+    )
 
 
 class ReminderScheduler:
@@ -20,8 +32,12 @@ class ReminderScheduler:
         self.scheduler = AsyncIOScheduler()
 
     @staticmethod
-    def _job_id(reminder_id: int) -> str:
-        return f"reminder:{reminder_id}"
+    def _job_prefix(reminder_id: int) -> str:
+        return f"reminder:{reminder_id}:"
+
+    @staticmethod
+    def _job_id(reminder_id: int, idx: int) -> str:
+        return f"reminder:{reminder_id}:{idx}"
 
     async def start(self) -> None:
         self.scheduler.start()
@@ -37,51 +53,72 @@ class ReminderScheduler:
             self.scheduler.shutdown(wait=False)
 
     def schedule_reminder(self, reminder: ReminderRecord) -> bool:
-        job_id = self._job_id(reminder.id)
+        self.remove_reminder(reminder.id)
         if not reminder.is_active:
-            self.remove_reminder(reminder.id)
             return False
 
         try:
-            trigger = build_trigger(reminder.schedule_type, reminder.schedule_data, reminder.timezone)
+            triggers = build_triggers(reminder.schedule_type, reminder.schedule_data, reminder.timezone)
         except Exception as exc:
             logger.error("Invalid schedule for reminder #%s: %s", reminder.id, exc)
             return False
 
-        # For one-time reminders in the past, skip scheduling
-        if reminder.schedule_type == "once":
-            next_fire = trigger.get_next_fire_time(None, datetime.now(trigger.timezone))
-            if next_fire is None:
-                logger.info("One-time reminder #%s is already in the past; skipping.", reminder.id)
-                return False
+        if not triggers:
+            return False
 
-        self.scheduler.add_job(
-            self._fire_reminder,
-            trigger=trigger,
-            id=job_id,
-            args=[reminder.id],
-            replace_existing=True,
-            misfire_grace_time=300,
-        )
-        return True
+        added = 0
+        for idx, trigger in enumerate(triggers):
+            if reminder.schedule_type == "once":
+                next_fire = trigger.get_next_fire_time(None, datetime.now(trigger.timezone))
+                if next_fire is None:
+                    logger.info("One-time reminder #%s is already in the past; skipping.", reminder.id)
+                    continue
+            self.scheduler.add_job(
+                self._fire_reminder,
+                trigger=trigger,
+                id=self._job_id(reminder.id, idx),
+                args=[reminder.id],
+                replace_existing=True,
+                misfire_grace_time=300,
+            )
+            added += 1
+
+        return added > 0
 
     def remove_reminder(self, reminder_id: int) -> None:
-        job_id = self._job_id(reminder_id)
-        if self.scheduler.get_job(job_id) is not None:
-            self.scheduler.remove_job(job_id)
+        prefix = self._job_prefix(reminder_id)
+        legacy_id = f"reminder:{reminder_id}"
+        for job in list(self.scheduler.get_jobs()):
+            if job.id == legacy_id or job.id.startswith(prefix):
+                self.scheduler.remove_job(job.id)
 
     def get_job_next_run(self, reminder_id: int) -> datetime | None:
-        job = self.scheduler.get_job(self._job_id(reminder_id))
-        return job.next_run_time if job else None
+        prefix = self._job_prefix(reminder_id)
+        legacy_id = f"reminder:{reminder_id}"
+        times = [
+            job.next_run_time
+            for job in self.scheduler.get_jobs()
+            if (job.id == legacy_id or job.id.startswith(prefix)) and job.next_run_time is not None
+        ]
+        return min(times) if times else None
 
     async def send_reminder_now(self, reminder: ReminderRecord) -> None:
         thread_id = reminder.thread_id if reminder.thread_id and reminder.thread_id > 0 else None
-        await self.bot.send_message(
+        reply_markup = build_read_ack_keyboard(0) if reminder.track_reads else None
+        sent = await self.bot.send_message(
             chat_id=reminder.chat_id,
             message_thread_id=thread_id,
             text=reminder.text,
+            reply_markup=reply_markup,
             disable_web_page_preview=True,
         )
+        if reminder.track_reads:
+            await self.db.record_delivery(
+                reminder_id=reminder.id,
+                chat_id=reminder.chat_id,
+                thread_id=reminder.thread_id,
+                message_id=sent.message_id,
+            )
 
     async def _fire_reminder(self, reminder_id: int) -> None:
         reminder = await self.db.get_reminder(reminder_id)
@@ -107,7 +144,6 @@ class ReminderScheduler:
             self.remove_reminder(reminder.id)
         except TelegramBadRequest as exc:
             logger.error("Failed to send reminder #%s to chat=%s thread=%s: %s", reminder.id, reminder.chat_id, reminder.thread_id, exc)
-            # If the topic was deleted or message thread not found, pause to avoid repeated failures
             if "thread not found" in str(exc).lower() or "chat not found" in str(exc).lower():
                 await self.db.set_reminder_active(reminder.id, False)
                 self.remove_reminder(reminder.id)

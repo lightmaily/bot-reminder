@@ -128,11 +128,29 @@ def wizard_schedule_type_kb(is_editing: bool = False) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def wizard_time_presets_kb(back_cb: str = "wiz:back:freq") -> InlineKeyboardMarkup:
+def wizard_time_presets_kb(
+    back_cb: str = "wiz:back:freq",
+    selected_times: list[str] | None = None,
+    multi: bool = True,
+) -> InlineKeyboardMarkup:
+    selected = set(selected_times or [])
     kb = InlineKeyboardBuilder()
     for t in TIME_PRESETS:
-        kb.button(text=f"🕒 {t}", callback_data=f"wiz:time:{t.replace(':', '')}")
+        mark = "✅" if (multi and t in selected) else "🕒"
+        kb.button(text=f"{mark} {t}", callback_data=f"wiz:time:{t.replace(':', '')}")
     kb.adjust(4, 4)
+
+    if multi:
+        kb.row(
+            InlineKeyboardButton(text="⚡ 2 раза (09:00, 18:00)", callback_data="wiz:tpreset:2"),
+            InlineKeyboardButton(text="⚡ 3 раза (09, 14, 19)", callback_data="wiz:tpreset:3"),
+        )
+        if selected:
+            kb.row(
+                InlineKeyboardButton(text=f"➡️ Готово ({len(selected)} раз/день)", callback_data="wiz:times_done"),
+                InlineKeyboardButton(text="🧹 Сброс", callback_data="wiz:tpreset:clear"),
+            )
+
     kb.row(
         InlineKeyboardButton(text="◀️ Назад", callback_data=back_cb),
         InlineKeyboardButton(text="❌ Отмена", callback_data="wiz:cancel_any"),
@@ -150,7 +168,7 @@ def wizard_once_date_kb() -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def wizard_weekdays_kb(selected_days: set[int]) -> InlineKeyboardMarkup:
+def wizard_weekdays_kb(selected_days: set[int], every_weeks: int = 1) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     for idx, label in enumerate(WEEKDAYS_RU):
         mark = "✅" if idx in selected_days else "⬜"
@@ -161,6 +179,25 @@ def wizard_weekdays_kb(selected_days: set[int]) -> InlineKeyboardMarkup:
         InlineKeyboardButton(text="💼 Будни", callback_data="wiz:wpreset:weekdays"),
         InlineKeyboardButton(text="🌴 Выходные", callback_data="wiz:wpreset:weekend"),
         InlineKeyboardButton(text="🔄 Все", callback_data="wiz:wpreset:all"),
+    )
+    week_labels = [(1, "Кажд. нед."), (2, "Раз в 2 нед."), (3, "Раз в 3 нед."), (4, "Раз в 4 нед.")]
+    kb.row(
+        *[
+            InlineKeyboardButton(
+                text=f"{'✅' if every_weeks == w else '⬜'} {lbl}",
+                callback_data=f"wiz:wfreq:{w}",
+            )
+            for w, lbl in week_labels[:2]
+        ]
+    )
+    kb.row(
+        *[
+            InlineKeyboardButton(
+                text=f"{'✅' if every_weeks == w else '⬜'} {lbl}",
+                callback_data=f"wiz:wfreq:{w}",
+            )
+            for w, lbl in week_labels[2:]
+        ]
     )
     if selected_days:
         kb.row(InlineKeyboardButton(text="➡️ Выбрать время", callback_data="wiz:wdays_done"))
@@ -270,14 +307,26 @@ def reminders_list_kb(
 def reminder_card_kb(reminder: ReminderRecord) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     toggle_text = "⏸ Поставить на паузу" if reminder.is_active else "▶️ Включить"
+    reads_toggle = "👁 Кнопка «Прочитал»: Вкл" if reminder.track_reads else "👁 Кнопка «Прочитал»: Выкл"
     kb.button(text=toggle_text, callback_data=f"rem:toggle:{reminder.id}")
     kb.button(text="🚀 Отправить сейчас", callback_data=f"rem:send_now:{reminder.id}")
+    kb.button(text="👁 Кто прочитал", callback_data=f"rem:reads:{reminder.id}")
+    kb.button(text=reads_toggle, callback_data=f"rem:toggle_reads:{reminder.id}")
     kb.button(text="✏️ Изменить текст", callback_data=f"rem:edit_text:{reminder.id}")
     kb.button(text="🔁 Изменить расписание", callback_data=f"rem:edit_sched:{reminder.id}")
     kb.button(text="🗑 Удалить", callback_data=f"rem:del_ask:{reminder.id}")
     kb.button(text="◀️ К списку группы", callback_data=f"rem:grp:{reminder.chat_id}")
     kb.button(text="🏠 Главное меню", callback_data="menu:home")
-    kb.adjust(2, 2, 1, 2)
+    kb.adjust(2, 2, 2, 1, 2)
+    return kb.as_markup()
+
+
+def reminder_reads_kb(reminder_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔄 Обновить", callback_data=f"rem:reads:{reminder_id}")
+    kb.button(text="◀️ К карточке", callback_data=f"rem:card:{reminder_id}")
+    kb.button(text="🏠 Главное меню", callback_data="menu:home")
+    kb.adjust(2, 1)
     return kb.as_markup()
 
 

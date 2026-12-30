@@ -7,9 +7,11 @@ from zoneinfo import ZoneInfo
 
 from bot.redis_database import UpstashRedisDatabase
 from bot.schedule_utils import (
+    build_message_link,
     format_schedule_ru,
     parse_datetime_str,
     parse_interval_str,
+    parse_multiple_times_str,
     parse_time_str,
     parse_timezone_input,
     parse_topic_link,
@@ -143,6 +145,28 @@ class TestScheduleUtils(unittest.TestCase):
             format_schedule_ru("once", {"run_at": dt.isoformat()}),
             "Один раз: 31.12.2026 в 10:00",
         )
+        # Multi-time & every-N-weeks formatting
+        self.assertEqual(
+            format_schedule_ru("daily", {"times": ["09:00", "18:00"]}),
+            "Каждый день 2 раз(а)/день (09:00, 18:00)",
+        )
+        self.assertEqual(
+            format_schedule_ru("weekly", {"days": [1, 3], "times": ["10:00", "17:00"], "every_weeks": 2}),
+            "Раз в 2 нед. (Вт, Чт) · 2 раз(а)/день (10:00, 17:00)",
+        )
+
+    def test_parse_multiple_times_and_message_link(self) -> None:
+        self.assertEqual(parse_multiple_times_str("9:00, 18:30"), ["09:00", "18:30"])
+        self.assertEqual(parse_multiple_times_str("14:00 09:00 14:00"), ["09:00", "14:00"])
+        self.assertIsNone(parse_multiple_times_str("25:00"))
+        self.assertEqual(
+            build_message_link(-1001234567890, 42, 555),
+            "https://t.me/c/1234567890/42/555",
+        )
+        self.assertEqual(
+            build_message_link(-1001234567890, 0, 555),
+            "https://t.me/c/1234567890/555",
+        )
 
 
 class TestUpstashRedisDatabase(unittest.IsolatedAsyncioTestCase):
@@ -209,6 +233,29 @@ class TestUpstashRedisDatabase(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fetched2.is_active)
         self.assertIsNotNone(fetched2.last_sent_at)
         self.assertEqual(len(await db.list_all_active_reminders()), 0)
+
+        # Deliveries & read receipts
+        await db.record_delivery(rem.id, -100111, 42, 9001)
+        already1, deliv1 = await db.mark_delivery_read(-100111, 9001, 501, "Иван Иванов", "ivan")
+        self.assertFalse(already1)
+        assert deliv1 is not None
+        self.assertEqual(len(deliv1.readers), 1)
+        already2, deliv2 = await db.mark_delivery_read(-100111, 9001, 501, "Иван Иванов", "ivan")
+        self.assertTrue(already2)
+        assert deliv2 is not None
+        self.assertEqual(len(deliv2.readers), 1)
+        _, deliv3 = await db.mark_delivery_read(-100111, 9001, 502, "Анна", None)
+        assert deliv3 is not None
+        self.assertEqual(len(deliv3.readers), 2)
+
+        deliveries = await db.list_reminder_deliveries(rem.id, limit=5)
+        self.assertEqual(len(deliveries), 1)
+        self.assertEqual(len(deliveries[0].readers), 2)
+
+        await db.set_reminder_track_reads(rem.id, False)
+        fetched3 = await db.get_reminder(rem.id)
+        assert fetched3 is not None
+        self.assertFalse(fetched3.track_reads)
 
         await db.delete_reminder(rem.id)
         self.assertIsNone(await db.get_reminder(rem.id))

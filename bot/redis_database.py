@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-from bot.database import GroupRecord, ReminderRecord, TopicRecord
+from bot.database import DeliveryRecord, GroupRecord, ReadReceiptRecord, ReminderRecord, TopicRecord
 
 if TYPE_CHECKING:
     import aiohttp
@@ -64,6 +64,14 @@ class RedisDatabase:
     @property
     def _k_user_tz(self) -> str:
         return f"{self.prefix}:user_tz"
+
+    @property
+    def _k_deliveries(self) -> str:
+        return f"{self.prefix}:deliveries"
+
+    @property
+    def _k_rem_deliveries(self) -> str:
+        return f"{self.prefix}:rem_deliveries"
 
     @staticmethod
     def _now_iso() -> str:
@@ -277,6 +285,7 @@ class RedisDatabase:
             last_sent_at=d.get("last_sent_at"),
             group_title=group_title,
             topic_name=topic_name,
+            track_reads=bool(d.get("track_reads", True)),
         )
 
     async def _load_groups_and_topics(
@@ -324,6 +333,7 @@ class RedisDatabase:
             "schedule_data": schedule_data,
             "timezone": tz_name,
             "is_active": True,
+            "track_reads": True,
             "created_at": self._now_iso(),
             "last_sent_at": None,
         }
@@ -421,7 +431,117 @@ class RedisDatabase:
         await self._mutate_reminder(reminder_id, _apply)
 
     async def delete_reminder(self, reminder_id: int) -> None:
+        raw_idx = await self._cmd("HGET", self._k_rem_deliveries, str(reminder_id))
+        if raw_idx:
+            for dkey in json.loads(raw_idx):
+                await self._cmd("HDEL", self._k_deliveries, str(dkey))
+            await self._cmd("HDEL", self._k_rem_deliveries, str(reminder_id))
         await self._cmd("HDEL", self._k_reminders, str(reminder_id))
+
+    async def set_reminder_track_reads(self, reminder_id: int, track_reads: bool) -> None:
+        await self._mutate_reminder(reminder_id, lambda d: d.__setitem__("track_reads", bool(track_reads)))
+
+    # ---------- Deliveries & Read Receipts ----------
+
+    @staticmethod
+    def _delivery_key(chat_id: int, message_id: int) -> str:
+        return f"{chat_id}:{message_id}"
+
+    @staticmethod
+    def _parse_delivery(d: dict[str, Any]) -> DeliveryRecord:
+        readers_dict = d.get("readers", {})
+        readers = [
+            ReadReceiptRecord(
+                user_id=int(r["user_id"]),
+                full_name=str(r["full_name"]),
+                username=r.get("username"),
+                read_at=str(r["read_at"]),
+            )
+            for r in readers_dict.values()
+        ]
+        readers.sort(key=lambda r: r.read_at)
+        return DeliveryRecord(
+            reminder_id=int(d["reminder_id"]),
+            chat_id=int(d["chat_id"]),
+            thread_id=int(d["thread_id"]),
+            message_id=int(d["message_id"]),
+            sent_at=str(d["sent_at"]),
+            readers=readers,
+        )
+
+    async def record_delivery(
+        self,
+        reminder_id: int,
+        chat_id: int,
+        thread_id: int,
+        message_id: int,
+    ) -> None:
+        dkey = self._delivery_key(chat_id, message_id)
+        payload = {
+            "reminder_id": reminder_id,
+            "chat_id": chat_id,
+            "thread_id": thread_id,
+            "message_id": message_id,
+            "sent_at": self._now_iso(),
+            "readers": {},
+        }
+        await self._cmd("HSET", self._k_deliveries, dkey, json.dumps(payload, ensure_ascii=False))
+
+        raw_idx = await self._cmd("HGET", self._k_rem_deliveries, str(reminder_id))
+        keys: list[str] = json.loads(raw_idx) if raw_idx else []
+        if dkey in keys:
+            keys.remove(dkey)
+        keys.insert(0, dkey)
+        # Keep only the 10 most recent deliveries per reminder to keep Redis compact
+        if len(keys) > 10:
+            for old_key in keys[10:]:
+                await self._cmd("HDEL", self._k_deliveries, old_key)
+            keys = keys[:10]
+        await self._cmd("HSET", self._k_rem_deliveries, str(reminder_id), json.dumps(keys))
+
+    async def get_delivery(self, chat_id: int, message_id: int) -> DeliveryRecord | None:
+        raw = await self._cmd("HGET", self._k_deliveries, self._delivery_key(chat_id, message_id))
+        if not raw:
+            return None
+        return self._parse_delivery(json.loads(raw))
+
+    async def mark_delivery_read(
+        self,
+        chat_id: int,
+        message_id: int,
+        user_id: int,
+        full_name: str,
+        username: str | None,
+    ) -> tuple[bool, DeliveryRecord | None]:
+        dkey = self._delivery_key(chat_id, message_id)
+        raw = await self._cmd("HGET", self._k_deliveries, dkey)
+        if not raw:
+            return False, None
+        d = json.loads(raw)
+        readers = d.setdefault("readers", {})
+        uid_str = str(user_id)
+        already = uid_str in readers
+        if not already:
+            readers[uid_str] = {
+                "user_id": user_id,
+                "full_name": full_name,
+                "username": username,
+                "read_at": self._now_iso(),
+            }
+            await self._cmd("HSET", self._k_deliveries, dkey, json.dumps(d, ensure_ascii=False))
+        return already, self._parse_delivery(d)
+
+    async def list_reminder_deliveries(self, reminder_id: int, limit: int = 5) -> list[DeliveryRecord]:
+        raw_idx = await self._cmd("HGET", self._k_rem_deliveries, str(reminder_id))
+        if not raw_idx:
+            return []
+        keys: list[str] = json.loads(raw_idx)[:limit]
+        result: list[DeliveryRecord] = []
+        for dkey in keys:
+            raw = await self._cmd("HGET", self._k_deliveries, str(dkey))
+            if raw:
+                result.append(self._parse_delivery(json.loads(raw)))
+        return result
 
 
 # Backward-compatible alias

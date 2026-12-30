@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatType
@@ -15,12 +17,14 @@ from bot.keyboards import (
     back_home_kb,
     reminder_card_kb,
     reminder_delete_confirm_kb,
+    reminder_reads_kb,
     reminders_groups_filter_kb,
     reminders_list_kb,
     truncate,
 )
 from bot.permissions import PermissionService
 from bot.schedule_utils import (
+    build_message_link,
     format_next_run_ru,
     format_schedule_ru,
     format_tz_short,
@@ -55,7 +59,8 @@ async def render_reminder_card(
         f"💬 <b>Тема:</b> {esc(reminder.topic_name)}\n"
         f"🔁 <b>Расписание:</b> {esc(sched_str)}\n"
         f"🕒 <b>Часовой пояс:</b> {esc(format_tz_short(reminder.timezone))}\n"
-        f"⏭ <b>Ближайшая отправка:</b> {esc(next_str)}\n\n"
+        f"⏭ <b>Ближайшая отправка:</b> {esc(next_str)}\n"
+        f"👁 <b>Кнопка «Прочитал(а)»:</b> {'Включена' if reminder.track_reads else 'Выключена'}\n\n"
         f"📝 <b>Текст:</b>\n<blockquote>{esc(reminder.text)}</blockquote>"
     )
     await edit_or_send(target, text, reply_markup=reminder_card_kb(reminder))
@@ -360,6 +365,92 @@ async def cb_rem_edit_sched(
         text=reminder.text,
     )
     await show_step_schedule_type(callback, state)
+
+
+@router.callback_query(F.data.startswith("rem:toggle_reads:"))
+async def cb_rem_toggle_reads(
+    callback: CallbackQuery,
+    bot: Bot,
+    db: Database,
+    perms: PermissionService,
+    scheduler: ReminderScheduler,
+) -> None:
+    reminder_id = int(callback.data.split(":")[2])  # type: ignore[union-attr]
+    reminder = await db.get_reminder(reminder_id)
+    if not reminder:
+        await callback.answer("Напоминание не найдено", show_alert=True)
+        return
+    if not await perms.is_group_admin(bot, db, reminder.chat_id, callback.from_user.id):
+        await callback.answer("⛔️ Нет прав администратора", show_alert=True)
+        return
+
+    new_val = not reminder.track_reads
+    await db.set_reminder_track_reads(reminder_id, new_val)
+    updated = await db.get_reminder(reminder_id)
+    assert updated is not None
+    await callback.answer("👁 Кнопка «Прочитал(а)» включена" if new_val else "👁 Кнопка «Прочитал(а)» выключена")
+    await render_reminder_card(callback, updated, scheduler)
+
+
+@router.callback_query(F.data.startswith("rem:reads:"))
+async def cb_rem_reads(
+    callback: CallbackQuery,
+    bot: Bot,
+    db: Database,
+    perms: PermissionService,
+) -> None:
+    reminder_id = int(callback.data.split(":")[2])  # type: ignore[union-attr]
+    reminder = await db.get_reminder(reminder_id)
+    if not reminder:
+        await callback.answer("Напоминание не найдено", show_alert=True)
+        return
+    if not await perms.is_group_admin(bot, db, reminder.chat_id, callback.from_user.id):
+        await callback.answer("⛔️ Нет прав администратора", show_alert=True)
+        return
+
+    await callback.answer()
+    deliveries = await db.list_reminder_deliveries(reminder_id, limit=5)
+    tz = ZoneInfo(reminder.timezone)
+
+    lines = [
+        f"👁 <b>Кто прочитал · Напоминание #{reminder.id}</b>",
+        f"🏢 {esc(reminder.group_title)} → 💬 {esc(reminder.topic_name)}",
+        "",
+    ]
+
+    if not deliveries:
+        lines.append(
+            "Пока нет отправленных сообщений с отслеживанием прочтений.\n\n"
+            "<i>Когда напоминание отправится в тему, под ним появится кнопка «✅ Прочитал(а)» — "
+            "здесь отобразится список всех, кто её нажал.</i>"
+        )
+    else:
+        for idx, d in enumerate(deliveries, start=1):
+            try:
+                sent_str = datetime.fromisoformat(d.sent_at).astimezone(tz).strftime("%d.%m.%Y в %H:%M")
+            except Exception:
+                sent_str = d.sent_at
+            link = build_message_link(d.chat_id, d.thread_id, d.message_id)
+            header = f"📨 <b>Отправка #{idx}</b> ({sent_str})"
+            if link:
+                header += f' · <a href="{link}">открыть в теме</a>'
+            lines.append(header)
+
+            if not d.readers:
+                lines.append("  <i>Пока никто не отметил прочтение</i>")
+            else:
+                lines.append(f"  Прочитали: <b>{len(d.readers)}</b>")
+                for r_idx, reader in enumerate(d.readers, start=1):
+                    try:
+                        r_time = datetime.fromisoformat(reader.read_at).astimezone(tz).strftime("%d.%m %H:%M")
+                    except Exception:
+                        r_time = ""
+                    uname = f" (@{esc(reader.username)})" if reader.username else ""
+                    time_part = f" — <i>{r_time}</i>" if r_time else ""
+                    lines.append(f"  {r_idx}. {esc(reader.full_name)}{uname}{time_part}")
+            lines.append("")
+
+    await edit_or_send(callback, "\n".join(lines), reply_markup=reminder_reads_kb(reminder.id))
 
 
 @router.callback_query(F.data.startswith("rem:del_ask:"))
