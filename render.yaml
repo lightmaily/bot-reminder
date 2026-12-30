@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: telegram-topic-reminder-bot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python -m bot.main
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: DEFAULT_TIMEZONE
+        value: Asia/Yekaterinburg
+      - key: PYTHON_VERSION
+        value: 3.12.8
